@@ -15,6 +15,15 @@ command -v gh   >/dev/null 2>&1 || brew install gh
 
 REPO="Jerryt-droid/claude-skills"
 
+# Under `curl | bash`, our stdin is the piped script — interactive gh prompts must read the
+# real terminal via /dev/tty, or they hang forever waiting on input that never comes.
+accept_invites() {
+  for id in $(gh api user/repository_invitations \
+        --jq ".[] | select(.repository.full_name==\"$REPO\") | .id" 2>/dev/null); do
+    gh api -X PATCH "user/repository_invitations/$id" >/dev/null
+  done
+}
+
 # Path A — kiosk/shared Mac with no GitHub identity: a fine-grained PAT (Contents:read
 # on claude-skills only) supplied via env. gh reads GH_TOKEN directly; no login/invite.
 #   export HARNESS_TOKEN=github_pat_xxx; curl -fsSL .../setup.sh | bash
@@ -23,15 +32,16 @@ if [ -n "${HARNESS_TOKEN:-}" ]; then
   export GH_TOKEN="$HARNESS_TOKEN"
 else
   # Path B — the setter-upper's own GitHub account (read-only collaborator on the repo).
-  # Log in with the repo scope needed to READ private-repo contents (not just be "logged in").
-  gh auth status >/dev/null 2>&1 || gh auth login -h github.com -s repo -w
-  gh auth refresh -h github.com -s repo >/dev/null 2>&1 || true   # top up scope on an existing login
-
-  # Auto-accept an invite the owner already sent for the private config repo.
-  for id in $(gh api user/repository_invitations \
-        --jq ".[] | select(.repository.full_name==\"$REPO\") | .id" 2>/dev/null); do
-    gh api -X PATCH "user/repository_invitations/$id" >/dev/null
-  done
+  if ! gh auth status >/dev/null 2>&1; then
+    [ -r /dev/tty ] || { echo "Not logged in and no terminal available. Set HARNESS_TOKEN or run 'gh auth login' first." >&2; exit 1; }
+    gh auth login -h github.com -s repo -w < /dev/tty
+  fi
+  accept_invites
+  # Only re-auth for scope if we genuinely can't read the repo — avoids a needless prompt every run.
+  if ! gh api "repos/$REPO" >/dev/null 2>&1 && [ -r /dev/tty ]; then
+    gh auth refresh -h github.com -s repo < /dev/tty || true
+    accept_invites
+  fi
 fi
 
 # Turn GitHub's private-repo 404 into a human message with the exact command the OWNER must run.
