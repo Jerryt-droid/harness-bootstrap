@@ -12,8 +12,54 @@ xcode-select -p >/dev/null 2>&1 || xcode-select --install
 command -v brew >/dev/null 2>&1 || /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 eval "$(/opt/homebrew/bin/brew shellenv)"
 command -v gh   >/dev/null 2>&1 || brew install gh
-gh auth status  >/dev/null 2>&1 || gh auth login          # BERT trusts GitHub as you (browser)
+
+REPO="Jerryt-droid/claude-skills"
+
+# Path A — kiosk/shared Mac with no GitHub identity: a fine-grained PAT (Contents:read
+# on claude-skills only) supplied via env. gh reads GH_TOKEN directly; no login/invite.
+#   export HARNESS_TOKEN=github_pat_xxx; curl -fsSL .../setup.sh | bash
+#   (set it via export or `... | HARNESS_TOKEN=xxx bash` — a var before curl won't reach bash)
+if [ -n "${HARNESS_TOKEN:-}" ]; then
+  export GH_TOKEN="$HARNESS_TOKEN"
+else
+  # Path B — the setter-upper's own GitHub account (read-only collaborator on the repo).
+  # Log in with the repo scope needed to READ private-repo contents (not just be "logged in").
+  gh auth status >/dev/null 2>&1 || gh auth login -h github.com -s repo -w
+  gh auth refresh -h github.com -s repo >/dev/null 2>&1 || true   # top up scope on an existing login
+
+  # Auto-accept an invite the owner already sent for the private config repo.
+  for id in $(gh api user/repository_invitations \
+        --jq ".[] | select(.repository.full_name==\"$REPO\") | .id" 2>/dev/null); do
+    gh api -X PATCH "user/repository_invitations/$id" >/dev/null
+  done
+fi
+
+# Turn GitHub's private-repo 404 into a human message with the exact command the OWNER must run.
+if ! gh api "repos/$REPO" >/dev/null 2>&1; then
+  if [ -n "${HARNESS_TOKEN:-}" ]; then
+    echo "ERROR: HARNESS_TOKEN can't read $REPO." >&2
+    echo "Check the PAT hasn't expired and is fine-grained with Contents:read on $REPO." >&2
+  else
+    me=$(gh api user --jq .login 2>/dev/null || echo "YOUR_USERNAME")
+    echo "ERROR: GitHub account '$me' can't see $REPO (private)." >&2
+    # Best-effort ping to the owner: file an access request on the PUBLIC bootstrap repo
+    # (skip if one is already open for this user, so re-runs don't spam).
+    BOOT_REPO="Jerryt-droid/harness-bootstrap"
+    if [ "$me" != "YOUR_USERNAME" ] && ! gh issue list -R "$BOOT_REPO" --state open \
+         --search "Access request: $me in:title" --json number --jq '.[0].number' 2>/dev/null | grep -q .; then
+      gh issue create -R "$BOOT_REPO" --title "Access request: $me" \
+        --body "Grant read access, then tell $me to re-run setup:
+\`\`\`
+gh api -X PUT repos/$REPO/collaborators/$me -f permission=pull
+\`\`\`" >/dev/null 2>&1 \
+        && echo "Filed an access request for '$me' — the owner has been notified." >&2
+    fi
+    echo "Or send this line to the repo owner, then re-run this setup:" >&2
+    echo "  gh api -X PUT repos/$REPO/collaborators/$me -f permission=pull" >&2
+  fi
+  exit 1
+fi
 
 # Pull ONLY the orchestrator out of the private repo (authenticated), then run it:
-gh api repos/Jerryt-droid/claude-skills/contents/claude-config/bootstrap-machine.sh --jq .content \
+gh api "repos/$REPO/contents/claude-config/bootstrap-machine.sh" --jq .content \
   | base64 -d | bash
