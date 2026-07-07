@@ -70,6 +70,12 @@ gh api -X PUT repos/$REPO/collaborators/$me -f permission=pull
   exit 1
 fi
 
-# Pull ONLY the orchestrator out of the private repo (authenticated), then run it:
-gh api "repos/$REPO/contents/claude-config/bootstrap-machine.sh" --jq .content \
-  | base64 -d | bash
+# Pull ONLY the orchestrator out of the private repo (authenticated), then run it.
+# Run it FROM A FILE, not `| bash`: piping the orchestrator through stdin lets any command
+# inside it that reads stdin (brew/docker prompts, gh auth login, npm, curl|sh) swallow the
+# not-yet-executed rest of the script, so bash hits EOF early and Phases 2+ never run.
+tmp="$(mktemp -t bootstrap-machine).sh"
+trap 'rm -f "$tmp"' EXIT
+gh api "repos/$REPO/contents/claude-config/bootstrap-machine.sh" --jq .content | base64 -d > "$tmp"
+# Give the orchestrator's own interactive commands the real terminal, not the exhausted curl pipe.
+if [ -r /dev/tty ]; then bash "$tmp" < /dev/tty; else bash "$tmp"; fi
